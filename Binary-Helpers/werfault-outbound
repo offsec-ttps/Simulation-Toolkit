@@ -1,0 +1,120 @@
+Here's a test harness for your rule. The key mechanism: when a process has an unhandled exception, Windows launches werfault.exe -u -p <crash-pid> -s <handle> with the crashing process as its parent (this is the user-session instance; the separate -pss instance in session 0 has svchost.exe as parent and is irrelevant). So to get ParentImage = Greenshot.exe, you need to cause a real unhandled exception inside Greenshot.exe. Which host werfault.exe contacts is controlled by WER configuration.
+Test matrix for your rule (werfault.exe outbound, exclude watson.events.data.microsoft.com, parent must be Greenshot.exe):
+Test	Parent of werfault.exe	Destination	Expected
+A (positive)	Greenshot.exe	your lab WER server (not watson)	alert fires
+B (exclusion)	Greenshot.exe	watson.events.data.microsoft.com	alert suppressed
+C (control, optional)	e.g. msinfo32.exe	lab WER server	alert suppressed (parent predicate)
+1. Lab setup
+- Test VM with Greenshot running as Greenshot.exe, EDR telemetry on, elevated PowerShell/CMD.
+- Listener for Test A, e.g. python3 -m http.server 8080 --bind 0.0.0.0 on 10.10.10.50 (WER will likely send a POST; Python logs it and returns 501 â€” that's fine, the TCP connection is what matters).
+- Make the WER server name resolve to the listener via a real DNS record so the EDR sees DNS + hostname, e.g. wer-test.lab.internal -> 10.10.10.50, or wer-test.10.10.10.50.nip.io. A hosts-file entry works but some EDRs won't enrich the destination domain, which can make the rule test ambiguous.
+- If your rule implicitly filters to public destinations, host the listener on a test VM with a public IP/hostname instead of RFC1918, otherwise Test A may not fire even when the rule is correct.
+2. Crash helper (Crash-Process.ps1)
+This injects a tiny faulting thread so the exception is a genuine unhandled exception inside the target process. Two variants (AV, UD2) produce different crash signatures, which avoids WER duplicate-report throttling between Test A and Test B.
+# Crash-Process.ps1  -- run elevated, lab VM only
+param(
+    [string]$Name = 'Greenshot',
+    [ValidateSet('AV','UD2')][string]$Variant = 'AV'
+)
+
+if (-not ('LabCrash' -as [type])) {
+Add-Type -TypeDefinition @"
+using System;
+using System.Runtime.InteropServices;
+public static class LabCrash {
+    [DllImport("kernel32.dll", SetLastError = true)]
+    static extern IntPtr OpenProcess(uint access, bool inherit, int pid);
+    [DllImport("kernel32.dll", SetLastError = true)]
+    static extern IntPtr VirtualAllocEx(IntPtr hProc, IntPtr addr, UIntPtr size, uint type, uint protect);
+    [DllImport("kernel32.dll", SetLastError = true)]
+    static extern bool WriteProcessMemory(IntPtr hProc, IntPtr baseAddr, byte[] buf, UIntPtr size, out UIntPtr written);
+    [DllImport("kernel32.dll", SetLastError = true)]
+    static extern IntPtr CreateRemoteThread(IntPtr hProc, IntPtr attr, UIntPtr stackSize, IntPtr start, IntPtr param, uint flags, out uint tid);
+    [DllImport("kernel32.dll", SetLastError = true)]
+    static extern bool CloseHandle(IntPtr h);
+
+    public static int Crash(int pid, byte[] code) {
+        IntPtr h = OpenProcess(0x1F0FFF, false, pid);
+        if (h == IntPtr.Zero) return Marshal.GetLastWin32Error();
+        try {
+            IntPtr mem = VirtualAllocEx(h, IntPtr.Zero, (UIntPtr)code.Length, 0x3000, 0x40);
+            if (mem == IntPtr.Zero) return Marshal.GetLastWin32Error();
+            UIntPtr written;
+            if (!WriteProcessMemory(h, mem, code, (UIntPtr)code.Length, out written)) return Marshal.GetLastWin32Error();
+            uint tid;
+            IntPtr th = CreateRemoteThread(h, IntPtr.Zero, UIntPtr.Zero, mem, IntPtr.Zero, 0, out tid);
+            if (th == IntPtr.Zero) return Marshal.GetLastWin32Error();
+            CloseHandle(th);
+            return 0;
+        } finally { CloseHandle(h); }
+    }
+}
+"@
+}
+
+$code = if ($Variant -eq 'UD2') { [byte[]](0x0F,0x0B,0xC3) } else { [byte[]](0x31,0xC0,0x89,0x00,0xC3) }
+$p = Get-Process -Name $Name -ErrorAction Stop | Select-Object -First 1
+$rc = [LabCrash]::Crash($p.Id, $code)
+if ($rc -ne 0) { throw "Crash injection failed (Win32 error $rc)" }
+"$Variant crash injected into $($p.ProcessName) PID $($p.Id)"
+Note: some EDRs flag/block CreateRemoteThread injection themselves. If the process doesn't actually crash, check for an unrelated injection alert or add a lab-only exclusion for your PowerShell test tooling.
+3. Test A â€” positive (alert should fire)
+:: 1) Make sure WER isn't disabled
+reg add "HKLM\SOFTWARE\Microsoft\Windows\Windows Error Reporting" /v Disabled /t REG_DWORD /d 0 /f
+
+:: Optional: suppress crash UI so the test is unattended
+reg add "HKLM\SOFTWARE\Microsoft\Windows\Windows Error Reporting" /v DontShowUI /t REG_DWORD /d 1 /f
+
+:: 2) Redirect WER to the lab "corporate" server (non-Microsoft destination)
+::    GPO path values: CorporateWerServer, CorporateWerUseSSL, CorporateWerPortNumber, CorporateWerUploadOnFreeNetworksOnly
+reg add "HKLM\SOFTWARE\Policies\Microsoft\Windows\Windows Error Reporting" /v CorporateWerServer /t REG_SZ /d "wer-test.lab.internal" /f
+reg add "HKLM\SOFTWARE\Policies\Microsoft\Windows\Windows Error Reporting" /v CorporateWerPortNumber /t REG_DWORD /d 8080 /f
+reg add "HKLM\SOFTWARE\Policies\Microsoft\Windows\Windows Error Reporting" /v CorporateWerUseSSL /t REG_DWORD /d 0 /f
+reg add "HKLM\SOFTWARE\Policies\Microsoft\Windows\Windows Error Reporting" /v CorporateWerUploadOnFreeNetworksOnly /t REG_DWORD /d 0 /f
+
+:: 3) Crash Greenshot -> werfault.exe spawned with ParentImage = Greenshot.exe
+powershell -NoProfile -ExecutionPolicy Bypass -File .\Crash-Process.ps1 -Name Greenshot -Variant AV
+Expected telemetry:
+- Process create: werfault.exe with command line -u -p <Greenshot PID> -s <handle>, parent Greenshot.exe (plus possibly a system-session -pss instance with parent svchost.exe â€” ignore that one).
+- DNS query for wer-test.lab.internal and outbound TCP from werfault.exe to the listener on :8080.
+- Your alert should fire.
+If nothing hits the listener, confirm the crash was recorded, then inspect telemetry for which binary actually egressed:
+Get-WinEvent -FilterHashtable @{LogName='Application'; Id=1000} -MaxEvents 3 | Format-List TimeCreated, Message
+Get-ChildItem "$env:ProgramData\Microsoft\Windows\WER\ReportQueue" -Directory -ErrorAction SilentlyContinue |
+  Sort-Object LastWriteTime -Descending | Select-Object -First 3 Name, LastWriteTime
+4. Test B â€” exclusion (alert should NOT fire)
+Remove the corporate override so WER goes back to Microsoft, then crash Greenshot again with the other variant:
+:: Remove corporate WER override
+reg delete "HKLM\SOFTWARE\Policies\Microsoft\Windows\Windows Error Reporting" /v CorporateWerServer /f
+reg delete "HKLM\SOFTWARE\Policies\Microsoft\Windows\Windows Error Reporting" /v CorporateWerPortNumber /f
+reg delete "HKLM\SOFTWARE\Policies\Microsoft\Windows\Windows Error Reporting" /v CorporateWerUseSSL /f
+reg delete "HKLM\SOFTWARE\Policies\Microsoft\Windows\Windows Error Reporting" /v CorporateWerUploadOnFreeNetworksOnly /f
+
+:: Make sure no local (non-policy) override is hiding here either
+reg query "HKLM\SOFTWARE\Microsoft\Windows\Windows Error Reporting" /v CorporateWERServer
+
+:: Restart Greenshot if it didn't relaunch, then crash again (different signature, avoids throttling)
+powershell -NoProfile -ExecutionPolicy Bypass -File .\Crash-Process.ps1 -Name Greenshot -Variant UD2
+Expected telemetry:
+- Same werfault.exe â†’ parent Greenshot.exe process event, and outbound 443 / DNS for watson.events.data.microsoft.com (or another *.watson.* host â€” see notes).
+- Raw network event should exist but the alert should not fire. Checking that the raw event is present is what proves the exclusion works, rather than the upload simply never happening.
+If the lab has no internet egress to Microsoft, simulate watson so the connection still occurs:
+- Add a lab DNS record watson.events.data.microsoft.com -> 10.10.10.50 (better than a hosts entry, because the client actually emits the DNS query), run a TLS listener on 443 (e.g., openssl s_server -accept 443 -cert test.pem -key test.key), run ipconfig /flushdns, then crash Greenshot. The EDR should show the DNS query and TCP/SNI attempt with that hostname.
+5. Optional control â€” wrong parent
+With the corporate override still active (re-apply Test A's registry values), crash a different process and confirm the parent predicate suppresses the alert:
+start "" msinfo32.exe
+timeout /t 2
+powershell -NoProfile -ExecutionPolicy Bypass -File .\Crash-Process.ps1 -Name msinfo32 -Variant AV
+This gives you werfault.exe with parent msinfo32.exe and a non-watson destination â€” your alert should not fire. If it does, the parent condition isn't working as written.
+6. Things worth capturing during validation
+- Which binary egresses: WER uploads can also be performed by wermgr.exe -upload (launched by Task Scheduler) in addition to or instead of werfault.exe. If Test A only produces wermgr.exe egress, a rule keyed strictly on werfault.exe network events will miss that path â€” that's a real finding, not just a test failure.
+- Exact watson hostname: common Microsoft WER destinations include watson.events.data.microsoft.com, umwatson.events.data.microsoft.com, kmwatson.events.data.microsoft.com, and watson.microsoft.com. If your exclusion is an exact match on watson.events.data.microsoft.com, any alternate watson host will not be excluded. Test B may surface that.
+- Proxy environments: if the endpoint has a proxy, EDR may record the proxy as the network destination and derive the domain from DNS/SNI. For clean validation, use direct egress or the lab DNS simulation.
+- Throttling/queue: if the second test produces a process event but no upload, wait ~30â€“60 s or force queued uploads with wermgr.exe -upload (noting that connection then originates from wermgr.exe).
+7. Cleanup
+reg delete "HKLM\SOFTWARE\Policies\Microsoft\Windows\Windows Error Reporting" /v CorporateWerServer /f
+reg delete "HKLM\SOFTWARE\Policies\Microsoft\Windows\Windows Error Reporting" /v CorporateWerPortNumber /f
+reg delete "HKLM\SOFTWARE\Policies\Microsoft\Windows\Windows Error Reporting" /v CorporateWerUseSSL /f
+reg delete "HKLM\SOFTWARE\Policies\Microsoft\Windows\Windows Error Reporting" /v CorporateWerUploadOnFreeNetworksOnly /f
+reg delete "HKLM\SOFTWARE\Microsoft\Windows\Windows Error Reporting" /v DontShowUI /f
+Or just revert the VM snapshot, which is cleaner.
